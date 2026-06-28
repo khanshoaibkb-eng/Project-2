@@ -1,0 +1,121 @@
+================================================================================
+PROJECT 2 - DIAGNOSE THE FAILURE TWICE
+HAND DIAGNOSIS (BEFORE AI)
+Date: June 19, 2026
+================================================================================
+
+INCIDENT ADOPTED: sample-incident.log (with sample-dmesg.log, sample-ps.txt,
+                  sample-iostat.txt)
+
+================================================================================
+ROOT CAUSE (One Sentence)
+================================================================================
+The model server (ollama/deepseek-7b in FP16) with a pre-allocated KV cache
+for context=32768, batch=4 required ~16GB of RAM, which exceeded the system's
+available physical memory, causing the kernel OOM-killer to forcefully
+terminate the process.
+
+SUBSYSTEM: MEMORY (sizing/workload allocation)
+
+================================================================================
+SINGLE OFFENDING LINE (QUOTED EXACTLY)
+================================================================================
+"Out of memory: Killed process 8423 (ollama) total-vm:18402112kB, anon-rss:15994208kB, file-rss:0kB, shmem-rss:0kB, UID:1000 oom_score_adj:0"
+
+Source: sample-incident.log, line 16; also in sample-dmesg.log, line 16
+Timestamp: Jun 19 02:31:09 2026
+
+================================================================================
+REASONING (What clues led here)
+================================================================================
+
+1. ANON-RSS VALUE (15994208 kB ≈ 16 GB):
+   - The anon-rss field shows the anonymous (non-file-backed) memory consumed
+     by the ollama process at the time of termination
+   - This represents the loaded model weights (FP16 7B ≈ 14-16GB) plus KV cache
+     pre-allocation overhead
+   - sample-ps.txt line 6 corroborates: ollama at 79.4% MEM (15994208 KB)
+
+2. MEMORY PRESSURE INDICATORS:
+   - sample-dmesg.log line 10: "Node 0 Normal: free:41208kB min:45056kB"
+   - Free memory (41MB) fell below minimum threshold (45MB)
+   - System had exhausted usable RAM
+
+3. KV CACHE PRE-ALLOCATION (Red Herring Clue):
+   - sample-incident.log line 9: "KV cache pre-allocated for context=32768, batch=4"
+   - This configuration pre-reserves memory for the inference engine, compounding
+     the problem
+   - FP16 7B model + large context + batch size = 16GB+ total memory requirement
+
+4. CRASH LOOP PATTERN (Double OOM Kill):
+   - sample-incident.log lines 14-16: First OOM kill (PID 8423)
+   - sample-incident.log line 21: systemd schedules restart ("restart counter at 1")
+   - sample-incident.log line 23: Second OOM kill (PID 8590) immediately after restart
+   - This proves the root cause is persistent (sizing problem), not transient
+   - If restarting fixed it, the service would run; it doesn't
+
+5. RED HERRINGS (Correctly identified as NOT the cause):
+   - sample-incident.log line 11-12: "nvme0n1: I/O timeout, retrying (attempt 1/3)"
+     and "I/O retry succeeded" → disk I/O succeeded, not the problem
+   - sample-incident.log line 7: USB device add (unrelated hardware event)
+   - sample-incident.log line 13: "request latency 4200ms exceeds soft limit"
+     → latency warning is a SYMPTOM of memory pressure, not root cause
+   - sample-incident.log line 25: "Daily apt upgrade and clean activities"
+     → timing coincidence only
+
+6. PROCESS STATE (sample-ps.txt):
+   - ollama: STAT=R (running, pinning CPU), %CPU=98.7, %MEM=79.4, RSS=15994208
+   - Process was actively executing (spinning on memory contention) when killed
+   - No indication of a code defect or service misconfiguration
+
+================================================================================
+FIX (Explicitly labeled: Root-Cause vs Symptom Patch)
+================================================================================
+
+ROOT-CAUSE FIXES (Choose one or combine):
+
+1. QUANTIZE THE MODEL (Reduce memory footprint):
+   - Convert deepseek-7b from FP16 to Q4_K_M quantization (~4-5GB instead of 16GB)
+   - Command example: ollama pull deepseek-7b:q4_k_m
+   - Trade-off: slight accuracy loss, but model remains usable
+   - Most practical for this system
+
+2. REDUCE KV CACHE PRE-ALLOCATION:
+   - Lower context window (e.g., context=4096 or 8192 instead of 32768)
+   - Reduce batch size (e.g., batch=1 instead of batch=4)
+   - This trades model throughput for memory efficiency
+
+3. ADD PHYSICAL RAM:
+   - Upgrade system RAM to 32GB or 64GB
+   - Allows running full-precision large models
+   - Most expensive; least practical for resource-constrained systems
+
+4. ADD MEMORY CAP + SWAP (Prevent hard crashes):
+   - Set MemoryMax in model-server.service systemd unit
+   - Example: MemoryMax=6G (prevents process from consuming >6GB)
+   - Provides graceful degradation instead of sudden OOM kill
+   - Combined with quantization for reliable operation
+
+SYMPTOM PATCHES (Wrong approach, would NOT fix this):
+
+- Simply restarting the service → DOES NOT WORK (crashes again immediately)
+  Proof: sample-incident.log shows two consecutive OOM kills after restart
+- Increasing swap space → WORSENS the problem (thrashes disk, not a memory supply)
+- Upgrading Ollama software → NOT A BUG (the issue is workload-memory mismatch)
+
+================================================================================
+VERIFIED VERDICT
+================================================================================
+
+This is a MEMORY SIZING failure, not an Ollama bug, not a code defect, and
+not a transient resource contention. The system attempted to run a model that
+requires more RAM than available. The proper fix is to either reduce the
+workload (quantize) or increase the resource (add RAM) and apply a MemoryMax
+cap to the service for predictable failure behavior.
+
+The crash loop is the tell: if this were a transient memory spike or a service
+bug, one restart would recover. It doesn't—it fails identically every 9-13
+seconds, proving the root cause is persistent and structural.
+
+================================================================================
+EOF
